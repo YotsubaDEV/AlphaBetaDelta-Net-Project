@@ -6,23 +6,33 @@
 #include <execution>
 #include <algorithm>
 #include <span>
+#include <string>
+#include <fstream>
+#include <cstdint>
+#include <unordered_map>
 constexpr double base = 10000.0;
 constexpr int max_seq_len = 5120;
-constexpr int d_model = 8;
-constexpr int n_heads = 2;
+constexpr int d_model = 768;
+constexpr int n_heads = 16;
 constexpr int expand = 4;
 constexpr int d_heads = d_model / n_heads;
 constexpr int d_ff = d_model*expand;
 constexpr size_t kernel_size = 4;
+constexpr size_t n_layers=12;
 using Ten4D=std::mdspan<float, std::dextents<size_t, 4>>;
+using constTen4D=std::mdspan<const float, std::dextents<size_t, 4>>;
 using Ten3D=std::mdspan<float, std::dextents<size_t, 3>>;
 using constTen3D=std::mdspan<const float, std::dextents<size_t, 3>>;
 using Mat2D=std::mdspan<float, std::dextents<size_t, 2>>;
 using constMat2D=std::mdspan<const float, std::dextents<size_t, 2>>;
 using Vec1D=std::mdspan<float, std::dextents<size_t, 1>>;
 using constVec1D=std::mdspan<const float, std::dextents<size_t, 1>>;
-struct AttnWeights{constMat2D w_att, A_q, A_k, A_v, B_q, B_k, B_v, wconv_Q, wconv_K, wconv_V, b_abd, Alog;constVec1D S_q, S_k, S_v, bias_q, bias_k, bias_v, bconv_q, bconv_k, bconv_v, w_norm,Q_norm;constTen3D w_abd,w_delta;};
-struct AttnCache{Mat2D x_add, Q, K, V, yA, yB, yW, conv_state_Q, conv_state_K, conv_state_V, conved_Q, conved_K, conved_V, ABD, Za, Zb, Zd,Delta,Alpha,Beta,KV;Vec1D V_old, Delta_V;Ten3D ssm_state, Q_hs, K_hs, V_hs,out_core;};
+struct AttnWeights{constMat2D w_att, A_q, A_k, A_v, B_q, B_k, B_v, wconv_Q, wconv_K, wconv_V, b_abd, Alog, w_o;constVec1D S_q, S_k, S_v, bias_q, bias_k, bias_v, bconv_q, bconv_k, bconv_v, w_norm,Q_norm;constTen3D w_abd,w_delta;};
+struct FFNWeight{constMat2D w_up,w_gate,w_down;constVec1D w_norm;};
+struct AttnCache{Mat2D x_add, Q, K, V, yA, yB, yW, conv_state_Q, conv_state_K, conv_state_V, conved_Q, conved_K, conved_V, ABD, Za, Zb, Zd,Delta,Alpha,Beta,KV,merge_Head,Out;Vec1D V_old, Delta_V;Ten3D ssm_state, Q_hs, K_hs, V_hs,out_core;};
+struct FFNCache{Mat2D out,gate,y;};
+struct All_layers_weight{constTen3D w_att, A_q, A_k, A_v, B_q, B_k, B_v, wconv_Q, wconv_K, wconv_V, b_abd, Alog, w_o,w_up,w_gate,w_down;constMat2D S_q, S_k, S_v, bias_q, bias_k, bias_v, bconv_q, bconv_k, bconv_v, w_normattn,Q_norm,w_normffn;constTen4D w_abd,w_delta;};
+struct All_layers_state{Ten4D State;Ten3D conv_state_Q, conv_state_K, conv_state_V;};
 void rmsnorm1d(Vec1D x, constVec1D w, float eps=1e-5f){
     double dim=static_cast<double>(x.size());
     double inv_rms=0;
@@ -275,20 +285,8 @@ void gateSwiGLUFull(Mat2D y, constMat2D x, constMat2D w_gate, constMat2D w_up,Ma
         }
     }
 }
-void gateSwiGLUVec(Vec1D y, constVec1D x, constMat2D w_gate, constMat2D w_up,Vec1D gate){
-    float silu_y;
-    matmulVec(gate,x,w_gate);
-    matmulVec(y,x,w_up);
-    for(size_t i=0;i<y.size();i++){
-        SiLU(gate[i],silu_y);
-        y[i]*=silu_y;
-    }
-}
 void outSwiGLU(Mat2D y, constMat2D x, constMat2D w_down){
     matmul2D(y,x,w_down);
-}
-void outSwiGLUVec(Vec1D y, constVec1D x, constMat2D w_down){
-    matmulVec(y,x,w_down);
 }
 void linear_lora(Mat2D y,Mat2D yA,Mat2D yB,Mat2D yW, constMat2D x, constMat2D w, constMat2D A, constMat2D B, constVec1D S, constVec1D bias){
     matmul2D(yW,x,w);
@@ -300,7 +298,7 @@ void linear_lora(Mat2D y,Mat2D yA,Mat2D yB,Mat2D yW, constMat2D x, constMat2D w,
         }
     }
 }
-void splidHead(Ten3D y, constMat2D x){
+void splitHead(Ten3D y, constMat2D x){
     for(size_t t=0;t<x.extent(0);t++){
         for(size_t h=0;h<n_heads;h++){
             for(size_t i=0;i<d_heads;i++){
@@ -315,10 +313,12 @@ void ABDNET_Core(Mat2D x,Ten3D Q,Ten3D K, Ten3D V,const AttnWeights& w,AttnCache
     for(size_t h=0;h<n_heads;h++){
         Mat2D Matssm(&cache.ssm_state[h,0, 0], cache.ssm_state.extent(1),cache.ssm_state.extent(2));
         Mat2D MatY(&cache.out_core[h,0, 0], cache.out_core.extent(1),cache.out_core.extent(2));
+
         constMat2D MatWDelta(&w.w_delta[h,0, 0], w.w_delta.extent(1),w.w_delta.extent(2));
         constMat2D MatWabd(&w.w_abd[h,0, 0], w.w_abd.extent(1),w.w_abd.extent(2));
         constVec1D Bias_row(&w.b_abd[h,0],w.b_abd.extent(1));
         constVec1D Alog_row(&w.Alog[h,0],w.Alog.extent(1));
+
         Mat2D MatK(&K[h,0, 0], K.extent(1),K.extent(2));
         Mat2D MatV(&V[h,0, 0], V.extent(1),V.extent(2));
         Mat2D MatQ(&Q[h,0, 0], Q.extent(1),Q.extent(2));
@@ -334,12 +334,15 @@ void ABDNET_Core(Mat2D x,Ten3D Q,Ten3D K, Ten3D V,const AttnWeights& w,AttnCache
             Vec1D A_row(&cache.Za[t,0],cache.Za.extent(1));
             Vec1D B_row(&cache.Zb[t,0],cache.Zb.extent(1));
             Vec1D D_row(&cache.Zd[t,0],cache.Zd.extent(1));
+
             Vec1D Delta_row(&cache.Delta[t,0],cache.Delta.extent(1));
             Vec1D Alpha_row(&cache.Alpha[t,0],cache.Alpha.extent(1));
             Vec1D Beta_row(&cache.Beta[t,0],cache.Beta.extent(1));
+
             Vec1D Ktok(&MatK[t,0],MatK.extent(1));
             Vec1D Vtok(&MatV[t,0],MatV.extent(1));
             Vec1D Qtok(&MatQ[t,0],MatQ.extent(1));
+
             Vec1D Y_row(&MatY[t,0],MatY.extent(1));
             matmulVecBias(Delta_row,D_row,MatWDelta,A_row);
             for(size_t i=0;i<Delta_row.size();i++){
@@ -361,6 +364,15 @@ void ABDNET_Core(Mat2D x,Ten3D Q,Ten3D K, Ten3D V,const AttnWeights& w,AttnCache
                 }
             }
             matmulVec(Y_row,Qtok,Matssm);
+        }
+    }
+}
+void mergeHead(AttnCache& cache){
+    for(size_t t=0;t<cache.out_core.extent(1);t++){
+        for(size_t h=0;h<cache.out_core.extent(0);h++){
+            for(size_t i=0;i<cache.out_core.extent(2);i++){
+                cache.merge_Head[t,i+h*d_heads]=cache.out_core[h,t,i];
+            }
         }
     }
 }
@@ -388,9 +400,9 @@ void attention(Mat2D x,const AttnWeights& w,AttnCache& cache,size_t start_pos, c
             cache.conved_V[t,i]=y;
         }
     }
-    splidHead(cache.Q_hs,cache.conved_Q);
-    splidHead(cache.K_hs,cache.conved_K);
-    splidHead(cache.V_hs,cache.conved_V);
+    splitHead(cache.Q_hs,cache.conved_Q);
+    splitHead(cache.K_hs,cache.conved_K);
+    splitHead(cache.V_hs,cache.conved_V);
     for(size_t h=0;h<n_heads;h++){
         Mat2D MatQ(&cache.Q_hs[h,0, 0], cache.Q_hs.extent(1),cache.Q_hs.extent(2));
         Mat2D MatK(&cache.K_hs[h,0, 0], cache.K_hs.extent(1),cache.K_hs.extent(2));
@@ -400,8 +412,92 @@ void attention(Mat2D x,const AttnWeights& w,AttnCache& cache,size_t start_pos, c
         RoPE(MatK,MatK,cos_table,sin_table,start_pos);
     }
     ABDNET_Core(x,cache.Q_hs,cache.K_hs,cache.V_hs,w,cache);
+    mergeHead(cache);
+    for(size_t t=0;t<cache.merge_Head.extent(0);t++){
+        Vec1D row_in(&cache.merge_Head[t,0], cache.merge_Head.extent(1));
+        Vec1D row_out(&cache.Out[t,0], cache.Out.extent(1));
+        Vec1D row_xadd(&cache.x_add[t,0], cache.x_add.extent(1));
+        matmulVecBias(row_out,row_in,w.w_o,row_xadd);
+    }
+}
+void SwiGLU(Mat2D x,const FFNWeight& w,AttnCache& cacheattn,FFNCache& cacheffn){
+    for(size_t t=0;t<cacheattn.Out.extent(0);t++){
+        for(size_t i=0;i<cacheattn.Out.extent(1);i++){
+            cacheattn.x_add[t,i]=cacheattn.Out[t,i];
+        }
+    }
+    rmsnorm2d(cacheattn.Out,w.w_norm);
+    gateSwiGLUFull(cacheffn.out,cacheattn.Out,w.w_gate,w.w_up,cacheffn.gate);
+    outSwiGLU(cacheffn.y,cacheffn.out,w.w_down);
+    for(size_t t=0;t<cacheffn.y.extent(0);t++){
+        for(size_t i=0;i<cacheffn.y.extent(1);i++){
+            x[t,i]=cacheffn.y[t,i]+cacheattn.x_add[t,i];
+        }
+    }
+}
+void ABDNet_Block(Mat2D x,const AttnWeights& wattn,AttnCache& cacheattn,size_t start_pos, constMat2D cos_table, constMat2D sin_table,const FFNWeight& wffn,FFNCache& cacheffn){
+    attention(x,wattn,cacheattn,start_pos,cos_table,sin_table);
+    SwiGLU(x,wffn,cacheattn,cacheffn);
+}
+void Full_layer(Mat2D x,const All_layers_state& state,All_layers_weight& w, AttnCache& cacheattn,size_t start_pos, constMat2D cos_table, constMat2D sin_table,FFNCache& cacheffn){
+    for(size_t l=0;l<n_layers;l++){
+        AttnWeights w_att{.w_att=constMat2D(&w.w_att[l, 0, 0], w.w_att.extent(1), w.w_att.extent(2)), 
+            .A_q=constMat2D(&w.A_q[l, 0, 0], w.A_q.extent(1), w.A_q.extent(2)), 
+            .A_k=constMat2D(&w.A_k[l, 0, 0], w.A_k.extent(1), w.A_k.extent(2)), 
+            .A_v=constMat2D(&w.A_v[l, 0, 0], w.A_v.extent(1), w.A_v.extent(2)), 
+            .B_q=constMat2D(&w.B_q[l, 0, 0], w.B_q.extent(1), w.B_q.extent(2)), 
+            .B_k=constMat2D(&w.B_k[l, 0, 0], w.B_k.extent(1), w.B_k.extent(2)), 
+            .B_v=constMat2D(&w.B_v[l, 0, 0], w.B_v.extent(1), w.B_v.extent(2)), 
+            .wconv_Q=constMat2D(&w.wconv_Q[l, 0, 0], w.wconv_Q.extent(1), w.wconv_Q.extent(2)), 
+            .wconv_K=constMat2D(&w.wconv_K[l, 0, 0], w.wconv_K.extent(1), w.wconv_K.extent(2)), 
+            .wconv_V=constMat2D(&w.wconv_V[l, 0, 0], w.wconv_V.extent(1), w.wconv_V.extent(2)), 
+            .b_abd=constMat2D(&w.b_abd[l, 0, 0], w.b_abd.extent(1), w.b_abd.extent(2)), 
+            .Alog=constMat2D(&w.Alog[l, 0, 0], w.Alog.extent(1), w.Alog.extent(2)), 
+            .w_o=constMat2D(&w.w_o[l, 0, 0], w.w_o.extent(1), w.w_o.extent(2)), 
+            .S_q=constVec1D(&w.S_q[l,0],w.S_q.extent(1)), 
+            .S_k=constVec1D(&w.S_k[l,0],w.S_k.extent(1)), 
+            .S_v=constVec1D(&w.S_v[l,0],w.S_v.extent(1)), 
+            .bias_q=constVec1D(&w.bias_q[l,0],w.bias_q.extent(1)), 
+            .bias_k=constVec1D(&w.bias_k[l,0],w.bias_k.extent(1)), 
+            .bias_v=constVec1D(&w.bias_v[l,0],w.bias_v.extent(1)), 
+            .bconv_q=constVec1D(&w.bconv_q[l,0],w.bconv_q.extent(1)), 
+            .bconv_k=constVec1D(&w.bconv_k[l,0],w.bconv_k.extent(1)), 
+            .bconv_v=constVec1D(&w.bconv_v[l,0],w.bconv_v.extent(1)), 
+            .w_norm=constVec1D(&w.w_normattn[l,0],w.w_normattn.extent(1)),
+            .Q_norm=constVec1D(&w.Q_norm[l,0],w.Q_norm.extent(1)),
+            .w_abd=constTen3D(&w.w_abd[l, 0, 0, 0], w.w_abd.extent(1), w.w_abd.extent(2),w.w_abd.extent(3)),
+            .w_delta=constTen3D(&w.w_delta[l, 0, 0, 0], w.w_delta.extent(1), w.w_delta.extent(2),w.w_delta.extent(3))
+        };
+        FFNWeight w_ffn{
+            .w_up=constMat2D(&w.w_up[l, 0, 0], w.w_up.extent(1), w.w_up.extent(2)), 
+            .w_gate=constMat2D(&w.w_gate[l, 0, 0], w.w_gate.extent(1), w.w_gate.extent(2)), 
+            .w_down=constMat2D(&w.w_down[l, 0, 0], w.w_down.extent(1), w.w_down.extent(2)), 
+            .w_norm=constVec1D(&w.w_normffn[l,0],w.w_normffn.extent(1)), 
+        };
+        cacheattn.conv_state_K=Mat2D(&state.conv_state_K[l, 0, 0], state.conv_state_K.extent(1), state.conv_state_K.extent(2));
+        cacheattn.conv_state_Q=Mat2D(&state.conv_state_Q[l, 0, 0], state.conv_state_Q.extent(1), state.conv_state_Q.extent(2)); 
+        cacheattn.conv_state_V=Mat2D(&state.conv_state_V[l, 0, 0], state.conv_state_V.extent(1), state.conv_state_V.extent(2));
+        cacheattn.ssm_state=Ten3D(&state.State[l, 0, 0,0], state.State.extent(1), state.State.extent(2), state.State.extent(3));
+        ABDNet_Block(x,w_att,cacheattn,start_pos,cos_table,sin_table,w_ffn,cacheffn);
+    }
+}
+void Model(std::string& text_in, std::string& text_out){
+    //
 }
 int main(){
+    std::ifstream f("vocab.bin", std::ios::binary);
+    uint32_t vocab_size = 0;
+    f.read(reinterpret_cast<char*>(&vocab_size), 4);
+    std::vector<std::string> id_to_token(vocab_size);
+    std::unordered_map<std::string, int> token_to_id;
+    for (uint32_t id = 0; id < vocab_size; id++) {
+        uint32_t len = 0;f.read(reinterpret_cast<char*>(&len), 4);
+        std::string s(len, '\0');
+        f.read(s.data(), len);
+        id_to_token[id] = s;
+        token_to_id[s] = static_cast<int>(id);
+    }
+
     float x_val=0.5f;
     float y_val=0.0f;
     std::vector<float> w_buf={1.0f, 1.0f, 1.0f, 1.0f};
@@ -538,5 +634,6 @@ int main(){
     RoPE(y_mat,x_mat,cos_table,sin_table,0);
     std::println("[[ {:.4f}, {:.4f}, {:.4f}, {:.4f} ],", y_mat[0,0],y_mat[0,1],y_mat[0,2],y_mat[0,3]);
     std::println(" [ {:.4f}, {:.4f}, {:.4f}, {:.4f} ]]", y_mat[1,0],y_mat[1,1],y_mat[1,2],y_mat[1,3]);
+    std::println("hay chat voi ABD");
     return 0;
 }
